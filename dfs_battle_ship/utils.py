@@ -159,6 +159,7 @@ def dfs(size, fix_map, inventory_count, row_hints, col_hints, grid, r, c, r_sums
         if val == 1 and not fixed_info:
             r_sums[r] -= 1
             c_sums[c] -= 1
-        grid[r][c] = 0
+        if not fixed_info:
+            grid[r][c] = 0
     return False
 
