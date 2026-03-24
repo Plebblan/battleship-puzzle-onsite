@@ -3,6 +3,8 @@ import cv2
 import numpy as np
 import os
 import time
+import tracemalloc
+import psutil
 from itertools import combinations
 pyautogui.FAILSAFE = True
 
@@ -330,6 +332,7 @@ def infer_completed_ships_by_length():
     changed = False
     visited_local = set()
     existing_counts = count_existing_ships_by_size()
+    print(existing_counts)
 
     for r in range(rows):
         for c in range(cols):
@@ -627,21 +630,61 @@ def extend_lonely_bodies_safe():
 
     return changed
 
+def estimate_max_merge_size(ship):
+    visited = set(ship)
+    frontier = list(ship)
+    blanks = set()
+    ships = [ship]
+
+    while frontier:
+        r,c = frontier.pop()
+
+        for dr,dc in [(-1,0),(1,0),(0,-1),(0,1)]:
+            nr,nc = r+dr,c+dc
+            if not (0<=nr<rows and 0<=nc<cols):
+                continue
+            if (nr,nc) in visited:
+                continue
+
+            visited.add((nr,nc))
+
+            if grid[nr][nc] == " ":
+                blanks.add((nr,nc))
+                frontier.append((nr,nc))
+
+            elif is_ship(grid[nr][nc]):
+                other = get_ship_cells(nr,nc,set())
+                ships.append(other)
+                frontier.extend(other)
+
+    total_ship_cells = sum(len(s) for s in ships)
+    connector_blanks = len(blanks)
+
+    return total_ship_cells + connector_blanks
+
 def enforce_fleet_blocking_rule():
     changed = False
-
+    visited_global = set()
     finished_counts = count_finished_ships()
-    visited_local = set()
+
+    # Determine largest ship still allowed
+    remaining_sizes = [
+        size for size in fleet_limits
+        if finished_counts.get(size,0) < fleet_limits[size]
+    ]
+    if not remaining_sizes:
+        return False
+    max_allowed_size = max(remaining_sizes)
 
     for r in range(rows):
         for c in range(cols):
 
-            if (r,c) in visited_local or not is_ship(grid[r][c]):
+            if (r,c) in visited_global or not is_ship(grid[r][c]):
                 continue
 
-            ship = get_ship_cells(r,c,visited_local)
+            ship = get_ship_cells(r,c,visited_global)
             for cell in ship:
-                visited_local.add(cell)
+                visited_global.add(cell)
 
             size = len(ship)
 
@@ -649,20 +692,29 @@ def enforce_fleet_blocking_rule():
             if not ship_can_grow(ship):
                 continue
 
-            next_size = size + 1
+            # --- NEW: estimate maximum merge size ---
+            max_merge_size = estimate_max_merge_size(ship)
 
-            # If no ships of next size allowed, or already all placed
-            if fleet_limits.get(next_size, 0) == 0:
-                changed |= surround_entire_ship(ship)
+            # If even maximum theoretical merge too small → block
+            if max_merge_size <= size or max_merge_size > max_allowed_size:
                 continue
 
-            if finished_counts.get(next_size, 0) >= fleet_limits.get(next_size, 0):
+            # If no ship of any larger possible size is allowed
+            possible_growth_sizes = range(size+1, max_merge_size+1)
+            growth_allowed = False
+            for s in possible_growth_sizes:
+                if finished_counts.get(s,0) < fleet_limits.get(s,0):
+                    growth_allowed = True
+                    break
+
+            if not growth_allowed:
                 changed |= surround_entire_ship(ship)
 
     return changed
 
 def prevent_illegal_ship_merges():
     changed = False
+    max_ship_size = max(fleet_limits.keys())
 
     for r in range(rows):
         for c in range(cols):
@@ -672,6 +724,7 @@ def prevent_illegal_ship_merges():
             adjacent_ships = []
             visited_local = set()
 
+            # Collect distinct adjacent ships
             for dr,dc in [(-1,0),(1,0),(0,-1),(0,1)]:
                 nr,nc = r+dr,c+dc
                 if 0<=nr<rows and 0<=nc<cols and is_ship(grid[nr][nc]):
@@ -684,13 +737,10 @@ def prevent_illegal_ship_merges():
             if len(adjacent_ships) >= 2:
                 merged_size = 1 + sum(len(ship) for ship in adjacent_ships)
 
-                if fleet_limits.get(merged_size,0) == 0:
+                # Core rule: merged ship would be too large
+                if merged_size > max_ship_size:
                     changed |= set_cell(r,c,".")
                     continue
-
-                finished_counts = count_finished_ships()
-                if finished_counts.get(merged_size,0) >= fleet_limits.get(merged_size,0):
-                    changed |= set_cell(r,c,".")
 
     return changed
 
@@ -1488,9 +1538,20 @@ def reconcile_board(new_grid):
     return changed
 
 print_grid()
+# ================= PERFORMANCE MONITOR =================
+process = psutil.Process(os.getpid())
+
+start_time = time.perf_counter()
+tracemalloc.start()
+
+ram_samples = []
+# =======================================================
 for puzzle_index in range(RUN_PUZZLES):
     print(f"\n===== PUZZLE {puzzle_index+1} / {RUN_PUZZLES} =====")
     while True:
+        # Performance sampling
+        current, peak = tracemalloc.get_traced_memory()
+        ram_samples.append(process.memory_info().rss)
         moves.clear()
         changed = solve_one_iteration()
 
@@ -1526,3 +1587,20 @@ print("\n=== SOLVED ===")
 print_grid()
 save_board("board_solved.txt")
 print("Solved board saved to board_solved.txt")
+# ================= PERFORMANCE REPORT =================
+end_time = time.perf_counter()
+current, peak = tracemalloc.get_traced_memory()
+tracemalloc.stop()
+
+total_time = end_time - start_time
+peak_ram_mb = peak / (1024 * 1024)
+avg_ram_mb = (sum(ram_samples) / len(ram_samples)) / (1024 * 1024) if ram_samples else 0
+final_ram_mb = process.memory_info().rss / (1024 * 1024)
+
+print("\n=== PERFORMANCE REPORT ===")
+print(f"Total runtime: {total_time:.3f} seconds")
+print(f"Peak RAM usage (tracemalloc): {peak_ram_mb:.2f} MB")
+print(f"Final RAM usage (RSS): {final_ram_mb:.2f} MB")
+print(f"Average RAM usage (RSS samples): {avg_ram_mb:.2f} MB")
+print("================================")
+# ======================================================
